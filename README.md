@@ -22,3 +22,11 @@ npm run dev
 ```bash
 npm run build
 ```
+
+## GitHub Pages 部署
+
+推送到 `main` 分支后，GitHub Actions 会自动构建并发布到：
+
+https://aopur.github.io/aopur-xincun/
+
+首次部署前，请在仓库 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**。
