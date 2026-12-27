@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import type { FormEvent } from 'react'
 import {
   Bell,
   ChevronRight,
@@ -27,6 +28,53 @@ type Problem = {
   output: string
   sampleInput: string
   sampleOutput: string
+}
+
+type AuthUser = {
+  id: string
+  email?: string
+}
+
+type AuthSession = {
+  access_token: string
+  refresh_token: string
+  expires_at?: number
+  expires_in?: number
+  user: AuthUser
+}
+
+const AUTH_SESSION_KEY = 'aopur-supabase-session'
+const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL ?? '')
+  .replace(/\/rest\/v1\/?$/, '')
+  .replace(/\/+$/, '')
+const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY ?? ''
+
+async function authRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error('登录服务尚未配置，请稍后再试。')
+  }
+
+  const response = await fetch(`${SUPABASE_URL}/auth/v1/${path}`, {
+    ...options,
+    headers: {
+      apikey: SUPABASE_KEY,
+      'Content-Type': 'application/json',
+      ...options.headers,
+    },
+  })
+  if (response.status === 204) return undefined as T
+  const result = await response.json() as T & { msg?: string; message?: string; error_description?: string }
+
+  if (!response.ok) {
+    throw new Error(result.msg ?? result.message ?? result.error_description ?? '请求失败，请稍后重试。')
+  }
+
+  return result
+}
+
+function persistSession(session: AuthSession) {
+  const expiresAt = session.expires_at ?? (session.expires_in ? Date.now() / 1000 + session.expires_in : undefined)
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify({ ...session, expires_at: expiresAt }))
 }
 
 const problems: Problem[] = [
@@ -139,6 +187,102 @@ function App() {
   const [editorOpen, setEditorOpen] = useState(false)
   const [language, setLanguage] = useState('C++ 17')
   const [code, setCode] = useState('#include <iostream>\nusing namespace std;\n\nint main() {\n    int a, b;\n    cin >> a >> b;\n    cout << a + b << "\\n";\n    return 0;\n}')
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null)
+  const [authOpen, setAuthOpen] = useState(false)
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authMessage, setAuthMessage] = useState('')
+  const [authError, setAuthError] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
+
+  useEffect(() => {
+    const saved = localStorage.getItem(AUTH_SESSION_KEY)
+    if (!saved) return
+
+    const restoreSession = async () => {
+      try {
+        const session = JSON.parse(saved) as AuthSession
+        let activeSession = session
+        if (session.expires_at && session.expires_at <= Date.now() / 1000) {
+          activeSession = await authRequest<AuthSession>('token?grant_type=refresh_token', {
+            method: 'POST',
+            body: JSON.stringify({ refresh_token: session.refresh_token }),
+          })
+          persistSession(activeSession)
+        }
+        const user = await authRequest<AuthUser>('user', {
+          headers: { Authorization: `Bearer ${activeSession.access_token}` },
+        })
+        setAuthUser(user)
+      } catch {
+        localStorage.removeItem(AUTH_SESSION_KEY)
+        setAuthError('登录状态已失效，请重新登录。')
+      }
+    }
+
+    void restoreSession()
+  }, [])
+
+  const openAuth = (mode: 'login' | 'signup' = 'login') => {
+    setAuthMode(mode)
+    setAuthMessage('')
+    setAuthError('')
+    setAuthOpen(true)
+  }
+
+  const submitAuth = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setAuthBusy(true)
+    setAuthError('')
+    setAuthMessage('')
+    try {
+      if (authMode === 'signup') {
+        const result = await authRequest<AuthSession | AuthUser>('signup', {
+          method: 'POST',
+          body: JSON.stringify({ email: authEmail, password: authPassword }),
+        })
+        if ('access_token' in result) {
+          persistSession(result)
+          setAuthUser(result.user)
+          setAuthOpen(false)
+        } else {
+          setAuthMessage('注册成功！请检查邮箱并确认后，再回来登录。')
+          setAuthMode('login')
+        }
+      } else {
+        const session = await authRequest<AuthSession>('token?grant_type=password', {
+          method: 'POST',
+          body: JSON.stringify({ email: authEmail, password: authPassword }),
+        })
+        persistSession(session)
+        setAuthUser(session.user)
+        setAuthOpen(false)
+      }
+      setAuthPassword('')
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : '操作失败，请稍后重试。')
+    } finally {
+      setAuthBusy(false)
+    }
+  }
+
+  const signOut = async () => {
+    try {
+      const saved = localStorage.getItem(AUTH_SESSION_KEY)
+      if (saved) {
+        const session = JSON.parse(saved) as AuthSession
+        await authRequest('logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        })
+      }
+      localStorage.removeItem(AUTH_SESSION_KEY)
+      setAuthUser(null)
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : '退出登录失败，请稍后重试。')
+    }
+  }
 
   const filteredProblems = useMemo(
     () =>
@@ -177,7 +321,17 @@ function App() {
         </nav>
         <div className="top-actions">
           <button className="icon-button" aria-label="通知"><Bell size={19} /></button>
-          <button className="user-button" aria-label="用户菜单"><CircleUserRound size={20} /><span>新生一号</span></button>
+          {authUser ? (
+            <div className="account-controls">
+              <span className="user-button"><CircleUserRound size={20} /><span>{authUser.email}</span></span>
+              <button className="sign-out-button" onClick={() => void signOut()}>退出</button>
+            </div>
+          ) : (
+            <div className="account-controls">
+              <button className="sign-in-button" onClick={() => openAuth('login')}>登录</button>
+              <button className="sign-up-button" onClick={() => openAuth('signup')}>注册</button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -378,6 +532,34 @@ function App() {
             </div>
             <textarea value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
           </div>
+        </div>
+      )}
+
+      {authOpen && (
+        <div className="editor-overlay" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setAuthOpen(false)
+        }}>
+          <section className="auth-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+            <button className="auth-close" onClick={() => setAuthOpen(false)} aria-label="关闭">×</button>
+            <div className="auth-brand"><span className="brand-mark"><Code2 size={20} /></span><span>AoPur <b>新手村</b></span></div>
+            <h2 id="auth-title">{authMode === 'login' ? '欢迎回来' : '创建你的账号'}</h2>
+            <p className="auth-subtitle">{authMode === 'login' ? '登录后继续你的算法学习之旅' : '注册账号，保存你的学习进度'}</p>
+            <form onSubmit={submitAuth}>
+              <label htmlFor="auth-email">邮箱</label>
+              <input id="auth-email" type="email" autoComplete="email" required value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} placeholder="name@example.com" />
+              <label htmlFor="auth-password">密码</label>
+              <input id="auth-password" type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={6} required value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} placeholder="至少 6 位密码" />
+              {authError && <p className="auth-error" role="alert">{authError}</p>}
+              {authMessage && <p className="auth-success" role="status">{authMessage}</p>}
+              <button className="auth-submit" type="submit" disabled={authBusy}>{authBusy ? '请稍候…' : authMode === 'login' ? '登录' : '注册'}</button>
+            </form>
+            <p className="auth-switch">
+              {authMode === 'login' ? '还没有账号？' : '已经有账号？'}
+              <button onClick={() => { setAuthMode(authMode === 'login' ? 'signup' : 'login'); setAuthError(''); setAuthMessage('') }}>
+                {authMode === 'login' ? '立即注册' : '去登录'}
+              </button>
+            </p>
+          </section>
         </div>
       )}
     </div>
