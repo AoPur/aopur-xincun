@@ -240,7 +240,13 @@ function App() {
       if (authMode === 'signup') {
         const result = await authRequest<AuthSession | AuthUser>('signup', {
           method: 'POST',
-          body: JSON.stringify({ email: authEmail, password: authPassword }),
+          body: JSON.stringify({
+            email: authEmail,
+            password: authPassword,
+            options: {
+              emailRedirectTo: new URL(import.meta.env.BASE_URL, window.location.origin).toString(),
+            },
+          }),
         })
         if ('access_token' in result) {
           persistSession(result)
