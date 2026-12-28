@@ -26,6 +26,10 @@ VITE_SUPABASE_ANON_KEY=sb_publishable_your_key
 
 在 Supabase **Authentication → URL Configuration** 中设置 Site URL 为 `https://aopur.github.io/aopur-xincun`，并添加 Redirect URL `https://aopur.github.io/aopur-xincun/**`。
 
+## 实时排行榜数据库设置
+
+在 Supabase **SQL Editor** 中运行 [`supabase/migrations/20261228000000_live_leaderboard.sql`](supabase/migrations/20261228000000_live_leaderboard.sql)。它会建立用户公开昵称、通过题目记录和实时排行榜所需的只读策略；不会删除或改动真实账号。公开客户端不能写入通过记录，只有可信的判题服务（使用 service role 的服务器端）才能记录 AC。当前网站还没有判题服务，因此榜单初始为空，代码提交不会被错误显示为 AC。
+
 构建生产版本：
 
 ```bash

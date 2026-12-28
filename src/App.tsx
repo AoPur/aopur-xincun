@@ -43,6 +43,13 @@ type AuthSession = {
   user: AuthUser
 }
 
+type LeaderboardEntry = {
+  user_id: string
+  username: string
+  has_red_square: boolean
+  solved_count: number
+}
+
 const AUTH_SESSION_KEY = 'aopur-supabase-session'
 const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL ?? '')
   .replace(/\/rest\/v1\/?$/, '')
@@ -75,6 +82,108 @@ async function authRequest<T>(path: string, options: RequestInit = {}): Promise<
 function persistSession(session: AuthSession) {
   const expiresAt = session.expires_at ?? (session.expires_in ? Date.now() / 1000 + session.expires_in : undefined)
   localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify({ ...session, expires_at: expiresAt }))
+}
+
+async function fetchLeaderboard(): Promise<LeaderboardEntry[]> {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error('排行榜服务尚未配置。')
+  }
+
+  const response = await fetch(
+    `${SUPABASE_URL}/rest/v1/leaderboard?select=user_id,username,has_red_square,solved_count&order=solved_count.desc,username.asc&limit=100`,
+    {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      },
+    },
+  )
+  if (!response.ok) {
+    throw new Error('排行榜数据暂不可用，请确认已在 Supabase 执行数据库迁移。')
+  }
+  return response.json() as Promise<LeaderboardEntry[]>
+}
+
+function subscribeToLeaderboard(onChange: () => void, onStatus: (connected: boolean) => void) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return () => {}
+
+  const socketUrl = new URL(`${SUPABASE_URL.replace(/^http/, 'ws')}/realtime/v1/websocket`)
+  socketUrl.searchParams.set('apikey', SUPABASE_KEY)
+  socketUrl.searchParams.set('vsn', '1.0.0')
+  let socket: WebSocket | undefined
+  let reconnectTimer: number | undefined
+  let heartbeatTimer: number | undefined
+  let reconnectDelay = 1000
+  let reference = 1
+  let stopped = false
+
+  const connect = () => {
+    if (stopped) return
+    socket = new WebSocket(socketUrl)
+    socket.onopen = () => {
+      reconnectDelay = 1000
+      socket?.send(JSON.stringify({
+        topic: 'realtime:public:leaderboard',
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { ack: false, self: false },
+            presence: { key: '' },
+            postgres_changes: [
+              { event: '*', schema: 'public', table: 'profiles' },
+              { event: '*', schema: 'public', table: 'problem_solves' },
+            ],
+          },
+          access_token: SUPABASE_KEY,
+        },
+        ref: String(reference),
+        join_ref: String(reference),
+      }))
+      reference += 1
+      heartbeatTimer = window.setInterval(() => {
+        if (socket?.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({
+            topic: 'phoenix',
+            event: 'heartbeat',
+            payload: {},
+            ref: String(reference++),
+          }))
+        }
+      }, 25000)
+    }
+    socket.onmessage = (event) => {
+      try {
+        const message = JSON.parse(String(event.data)) as { event?: string; payload?: { status?: string; response?: { postgres_changes?: unknown[] } } }
+        if (message.event === 'phx_reply' && message.payload?.status === 'ok') {
+          onStatus(true)
+          if ((message.payload.response?.postgres_changes?.length ?? 0) === 0) {
+            onStatus(false)
+          }
+        } else if (message.event === 'postgres_changes') {
+          onChange()
+        }
+      } catch {
+        onStatus(false)
+      }
+    }
+    socket.onerror = () => onStatus(false)
+    socket.onclose = () => {
+      onStatus(false)
+      if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer)
+      if (!stopped) {
+        reconnectTimer = window.setTimeout(connect, reconnectDelay)
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000)
+      }
+    }
+  }
+
+  connect()
+  return () => {
+    stopped = true
+    if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
+    if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer)
+    socket?.close()
+  }
 }
 
 const problems: Problem[] = [
@@ -170,15 +279,6 @@ const problems: Problem[] = [
   },
 ]
 
-const ranking = [
-  ['1', 'Leaf', '1280', '486', '186'],
-  ['2', '星河', '1245', '451', '173'],
-  ['3', 'LittleCode', '1198', '429', '169'],
-  ['4', 'Hikari', '1162', '402', '158'],
-  ['5', '夜行者', '1088', '376', '147'],
-  ['6', '橘子汽水', '1042', '348', '139'],
-]
-
 function App() {
   const [page, setPage] = useState<Page>('home')
   const [selectedProblem, setSelectedProblem] = useState(problems[0])
@@ -195,6 +295,34 @@ function App() {
   const [authMessage, setAuthMessage] = useState('')
   const [authError, setAuthError] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
+  const [submissionNotice, setSubmissionNotice] = useState('')
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
+  const [leaderboardError, setLeaderboardError] = useState('')
+  const [leaderboardLoading, setLeaderboardLoading] = useState(true)
+  const [realtimeConnected, setRealtimeConnected] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    const loadLeaderboard = async () => {
+      try {
+        const entries = await fetchLeaderboard()
+        if (active) {
+          setLeaderboard(entries)
+          setLeaderboardError('')
+        }
+      } catch (error) {
+        if (active) setLeaderboardError(error instanceof Error ? error.message : '排行榜加载失败。')
+      } finally {
+        if (active) setLeaderboardLoading(false)
+      }
+    }
+    void loadLeaderboard()
+    const unsubscribe = subscribeToLeaderboard(() => void loadLeaderboard(), setRealtimeConnected)
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
 
   useEffect(() => {
     const saved = localStorage.getItem(AUTH_SESSION_KEY)
@@ -301,6 +429,9 @@ function App() {
       ),
     [query, difficulty],
   )
+  const myLeaderboardEntry = authUser
+    ? leaderboard.find((entry) => entry.user_id === authUser.id)
+    : undefined
 
   const navigate = (nextPage: Page) => {
     setPage(nextPage)
@@ -329,7 +460,9 @@ function App() {
           <button className="icon-button" aria-label="通知"><Bell size={19} /></button>
           {authUser ? (
             <div className="account-controls">
-              <span className="user-button"><CircleUserRound size={20} /><span>{authUser.email}</span></span>
+              <span className="user-button"><CircleUserRound size={20} /><span>{authUser.email}</span>
+                {authUser.email?.toLowerCase() === '121237193@qq.com' && <i className="red-square-badge" title="特别标识" aria-label="红色方块特别标识" />}
+              </span>
               <button className="sign-out-button" onClick={() => void signOut()}>退出</button>
             </div>
           ) : (
@@ -391,27 +524,33 @@ function App() {
               <div className="stats-card">
                 <div className="aside-title"><span>我的进度</span><LayoutDashboard size={17} /></div>
                 <div className="level-row">
-                  <div className="level-ring">Lv.4</div>
-                  <div><strong>新手法师</strong><p>经验值 420 / 600</p></div>
+                  <div className="level-ring">{myLeaderboardEntry ? `#${leaderboard.indexOf(myLeaderboardEntry) + 1}` : '—'}</div>
+                  <div>
+                    <strong>{authUser ? authUser.email : '访客'}</strong>
+                    <p>{authUser ? `已通过 ${myLeaderboardEntry?.solved_count ?? 0} 道题` : '登录后查看真实学习进度'}</p>
+                  </div>
                 </div>
-                <div className="level-track"><i /></div>
                 <div className="stats-grid">
-                  <div><strong>12</strong><span>已通过</span></div>
-                  <div><strong>28</strong><span>提交次数</span></div>
-                  <div><strong>4</strong><span>连续打卡</span></div>
+                  <div><strong>{myLeaderboardEntry?.solved_count ?? 0}</strong><span>已通过</span></div>
+                  <div><strong>{leaderboard.length}</strong><span>榜单用户</span></div>
+                  <div><strong>{realtimeConnected ? '实时' : '连接中'}</strong><span>排名状态</span></div>
                 </div>
               </div>
 
               <div className="rank-card">
-                <div className="aside-title"><span>本周排行</span><Trophy size={17} /></div>
-                {ranking.slice(0, 5).map((row) => (
-                  <button className="rank-row" key={row[1]} onClick={() => navigate('ranking')}>
-                    <span className={`rank-number ${row[0] === '1' ? 'gold' : ''}`}>{row[0]}</span>
-                    <span className="rank-avatar">{row[1].slice(0, 1)}</span>
-                    <span className="rank-name">{row[1]}</span>
-                    <strong>{row[2]}</strong>
-                  </button>
+                <div className="aside-title"><span>实时排行</span><Trophy size={17} /></div>
+                {leaderboard.slice(0, 5).map((entry, index) => (
+                  <div className="rank-row" key={entry.user_id}>
+                    <span className={`rank-number ${index === 0 ? 'gold' : ''}`}>{index + 1}</span>
+                    <span className="rank-avatar">{entry.username.slice(0, 1)}</span>
+                    <span className="rank-name">{entry.username}{entry.has_red_square && <i className="red-square-badge" aria-label="红色方块特别标识" />}</span>
+                    <strong>{entry.solved_count}</strong>
+                  </div>
                 ))}
+                {leaderboardLoading && <p className="rank-empty">正在加载排名…</p>}
+                {!leaderboardLoading && !leaderboard.length && !leaderboardError && <p className="rank-empty">还没有通过题目，快来成为第一个 AC 的人吧。</p>}
+                {leaderboardError && <p className="rank-empty rank-error">{leaderboardError}</p>}
+                <span className={`realtime-indicator ${realtimeConnected ? 'online' : ''}`}>{realtimeConnected ? '实时更新中' : '连接中…'}</span>
               </div>
             </aside>
           </section>
@@ -463,7 +602,7 @@ function App() {
               </section>
             </article>
             <aside className="problem-side">
-              <button className="submit-button" onClick={() => setEditorOpen(true)}><Code2 size={18} /> 提交代码</button>
+              <button className="submit-button" onClick={() => { setSubmissionNotice(''); setEditorOpen(true) }}><Code2 size={18} /> 提交代码</button>
               <div className="info-card">
                 <div className="aside-title"><span>题目统计</span></div>
                 <div className="info-stat"><span>通过人数</span><strong>{selectedProblem.accepted}</strong></div>
@@ -483,18 +622,7 @@ function App() {
             <div className="page-header"><div><span className="section-kicker">SUBMISSIONS</span><h1>提交记录</h1></div></div>
             <div className="submission-table">
               <div className="submission-head"><span>提交编号</span><span>题目</span><span>语言</span><span>状态</span><span>耗时</span><span>提交时间</span></div>
-              {[
-                ['#4821', 'A + B Problem', 'C++ 17', 'Accepted', '62 ms', '今天 09:42'],
-                ['#4818', '三角形判断', 'C++ 17', 'Wrong Answer', '18 ms', '昨天 21:16'],
-                ['#4809', '最大公约数', 'C++ 17', 'Accepted', '41 ms', '昨天 18:03'],
-                ['#4796', '递归求阶乘', 'Python 3', 'Accepted', '73 ms', '2026-12-24'],
-              ].map((row) => (
-                <div className="submission-row" key={row[0]}>
-                  <span>{row[0]}</span><strong>{row[1]}</strong><span>{row[2]}</span>
-                  <span className={row[3] === 'Accepted' ? 'accepted' : 'wrong'}>{row[3]}</span>
-                  <span>{row[4]}</span><span>{row[5]}</span>
-                </div>
-              ))}
+            <p className="submission-empty">暂时没有真实提交记录。接入安全判题服务后，评测结果才会显示在这里。</p>
             </div>
           </section>
         )}
@@ -502,22 +630,20 @@ function App() {
         {page === 'ranking' && (
           <section className="page-container ranking-page">
             <div className="page-header"><div><span className="section-kicker">RANKING</span><h1>排行榜</h1></div></div>
-            <div className="rank-podium">
-              {[ranking[1], ranking[0], ranking[2]].map((row, index) => (
-                <div className={`podium-card place-${index === 1 ? 1 : index === 0 ? 2 : 3}`} key={row[1]}>
-                  <span className="podium-place">{index === 1 ? '1' : index === 0 ? '2' : '3'}</span>
-                  <div className="podium-avatar">{row[1].slice(0, 1)}</div>
-                  <strong>{row[1]}</strong><span>{row[2]} EXP</span>
-                </div>
-              ))}
-            </div>
             <div className="full-ranking">
-              {ranking.map((row) => (
-                <div className="full-rank-row" key={row[1]}>
-                  <span className="rank-number">{row[0]}</span><span className="rank-avatar">{row[1].slice(0, 1)}</span>
-                  <strong>{row[1]}</strong><span><b>{row[3]}</b> 通过题目</span><span><b>{row[4]}</b> 连续提交</span><strong className="exp">{row[2]} EXP</strong>
+              <div className="full-rank-head"><span>名次</span><span>用户</span><span>通过题目</span></div>
+              {leaderboard.map((entry, index) => (
+                <div className="full-rank-row" key={entry.user_id}>
+                  <span className={`rank-number ${index === 0 ? 'gold' : ''}`}>{index + 1}</span>
+                  <span className="rank-avatar">{entry.username.slice(0, 1)}</span>
+                  <strong>{entry.username}{entry.has_red_square && <i className="red-square-badge" aria-label="红色方块特别标识" />}</strong>
+                  <span><b>{entry.solved_count}</b> 题</span>
                 </div>
               ))}
+              {leaderboardLoading && <p className="ranking-empty">正在加载排名…</p>}
+              {!leaderboardLoading && !leaderboard.length && !leaderboardError && <p className="ranking-empty">目前没有 AC 记录。完成首道题目后，排行榜就会出现。</p>}
+              {leaderboardError && <p className="ranking-empty rank-error">{leaderboardError}</p>}
+              <div className="ranking-status"><span className={`realtime-indicator ${realtimeConnected ? 'online' : ''}`}>{realtimeConnected ? '实时更新中' : '连接中…'}</span></div>
             </div>
           </section>
         )}
@@ -534,8 +660,9 @@ function App() {
               <select value={language} onChange={(e) => setLanguage(e.target.value)}>
                 <option>C++ 17</option><option>C++ 20</option><option>Python 3</option><option>Java 17</option>
               </select>
-              <button onClick={() => { setEditorOpen(false); navigate('submissions') }}>提交评测</button>
+              <button onClick={() => setSubmissionNotice('尚未接入安全判题服务，代码没有提交，也不会计入排行榜。')}>提交评测</button>
             </div>
+            {submissionNotice && <p className="submission-notice" role="status">{submissionNotice}</p>}
             <textarea value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
           </div>
         </div>
